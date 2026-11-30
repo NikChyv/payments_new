@@ -3,7 +3,7 @@
 -- Единственный путь для anon — SECURITY DEFINER функции по токену.
 
 begin;
-select plan(32);
+select plan(33);
 
 -- ---- RLS включён везде, где есть данные ----
 select ok((select relrowsecurity from pg_class where oid = 'public.payments'::regclass),
@@ -100,6 +100,8 @@ select ok(has_function_privilege('anon',
 select ok(has_function_privilege('anon',
           'public.edit_payment_by_token(text,text,text,numeric,text,date,text,text,boolean,text,text,jsonb)', 'EXECUTE'),
           'anon по-прежнему может исправить свою заявку');
+select ok(has_function_privilege('anon', 'public.cancel_payment_by_token(text,text)', 'EXECUTE'),
+          'anon по-прежнему может отменить свою заявку');
 -- пересоздание функции сбрасывает права: если забыть grant, клиенты встанут
 select ok(not has_function_privilege('anon', 'public.normalize_files(jsonb,text,text)', 'EXECUTE'),
           'служебная normalize_files анониму недоступна');

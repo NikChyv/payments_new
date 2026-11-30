@@ -1,6 +1,6 @@
 // Проверяет подпись «чьё это» в мгновенных уведомлениях сотрудникам, когда у
 // двух бухгалтеров один Telegram на двоих (13.10): «новая заявка», «клиент
-// ответил», «клиент изменил заявку».
+// ответил», «клиент изменил заявку», «клиент отменил заявку» (30.11).
 //
 // Зачем отдельный скрипт: кому и чьё сообщение, решает база, и это покрыто
 // pgTAP (shared_telegram_test.sql). Но сам текст собирают две Edge Functions,
@@ -67,6 +67,7 @@ const firms = [
 ];
 
 const cleanup = async () => {
+  await rest("payments_audit?payment_id=like.notifycheck-*", { method: "DELETE" });
   await rest(`clients?id=in.(${firms.map((f) => f.id).join(",")})`, { method: "DELETE" });
   const list = await (await fetch(`${API}/auth/v1/admin/users?per_page=200`, { headers: H })).json();
   for (const u of list.users ?? []) {
@@ -126,6 +127,23 @@ try {
   ok(title(SHARED) === "✏️ <b>Клиент изменил заявку · Валентина</b>", "в общий чат — с именем");
   ok(title(ADMIN) === "✏️ <b>Клиент изменил заявку</b>", "админу — без имени");
   ok(/Получатель: Белтелеком → <b>Белтелеком-2<\/b>/.test(sent.find((m) => m.chat_id === SHARED)?.text ?? ""), "список изменений на месте");
+
+  console.log("Клиент отменил заявку (вебхук на удаление)");
+  // Кто удалил, функция узнаёт по журналу — заводим туда запись, как её
+  // оставил бы cancel_payment_by_token (anon) или удаление из очереди.
+  const audit = (pid, role) => rest("payments_audit", { method: "POST",
+    body: JSON.stringify({ payment_id: pid, client_id: fEl.id, action: "DELETE", old_status: "new", changed_role: role }) });
+  await audit("notifycheck-cancel", "anon");
+  await fn("notify-payment", { type: "DELETE", record: null, old_record: record(fEl, { id: "notifycheck-cancel" }) });
+  ok(title(SHARED) === "❌ <b>Клиент отменил заявку · Елена &lt;Е&gt;</b>", "отмена клиентом — бухгалтеру, в общий чат с именем");
+  ok(title(ADMIN) === "❌ <b>Клиент отменил заявку</b>", "админу — без имени");
+  ok(/👤 Клиент: Фирма Елены\n💳 Кому: Белтелеком\n💰 Сумма: 184,50 Br/.test(sent.find((m) => m.chat_id === SHARED)?.text ?? ""),
+    "в сообщении фирма, получатель и сумма");
+  await audit("notifycheck-staffdel", "authenticated");
+  await fn("notify-payment", { type: "DELETE", record: null, old_record: record(fEl, { id: "notifycheck-staffdel" }) });
+  ok(sent.length === 0, "удалил сам бухгалтер — никому не пишем");
+  await fn("notify-payment", { type: "DELETE", record: null, old_record: record(fEl, { id: "notifycheck-noaudit" }) });
+  ok(sent.length === 0, "нет записи в журнале (удалили служебно) — тоже молчим");
 
   console.log("Общий Telegram перестал быть общим");
   await rest(`staff?id=eq.${people[1].id}`, { method: "PATCH", body: JSON.stringify({ telegram_id: 990003 }) });

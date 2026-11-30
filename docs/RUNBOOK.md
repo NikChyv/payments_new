@@ -341,8 +341,9 @@ secret»). Тогда ротировать JWT-секрет **не нужно** 
 1. фронт → `sb_publishable_…` в `app/js/config.js`, пуш;
 2. секрет `SB_SECRET_KEY` = `sb_secret_…` в Edge Functions → Secrets,
    передеплоить функции (код читает его с откатом на legacy);
-3. `scripts/webhooks.sql` в SQL Editor — пересоздаёт оба Database Webhook
-   с новым ключом и заголовком `x-webhook-secret`;
+3. `scripts/webhooks.sql` в SQL Editor — пересоздаёт Database Webhooks (их три: третий,
+   notify-payment-delete, копируется со второго) с новым ключом и заголовком
+   `x-webhook-secret`;
 4. секрет `WEBHOOK_SECRET` в Edge Functions → Secrets (та же строка, что в
    триггерах) — только теперь включается проверка в функциях;
 5. проверить сквозной сценарий на тестовой фирме;

@@ -47,8 +47,13 @@ create trigger "notify-payment"
     '5000'
   );
 
+-- Бухгалтерам: клиент отменил заявку (30.11). Копия «notify-payment» на
+-- удаление — с теми же адресом и заголовками, поэтому руками не пишется:
+-- функция берёт их у триггера выше (миграция 20261130000001).
+select public.sync_delete_webhook();
+
 commit;
 
--- Проверка: два триггера на месте.
+-- Проверка: три триггера на месте (третий — notify-payment-delete).
 --   select tgname from pg_trigger
 --    where tgrelid = 'public.payments'::regclass and not tgisinternal;

@@ -7,7 +7,7 @@ import { PERSONAL, addClient, refreshClients, rotateClientToken, deleteClientByI
 import { exportClientPayments } from './export.js';
 import { render, onListClick, initQueue } from './queue.js';
 import {
-  loadClientByToken, loadPaymentsByToken, submitPaymentByToken, editPaymentByToken, renderClient,
+  loadClientByToken, loadPaymentsByToken, submitPaymentByToken, editPaymentByToken, cancelPaymentByToken, renderClient,
   resetClientFilter, openClientReply, initClientReply,
 } from './client_view.js';
 import { initThreadDialog } from './thread.js';
@@ -488,6 +488,18 @@ async function init() {
 
     const dup = find("data-dup");
     if (dup) { fillFormForDuplicate(dup); return; }
+
+    // клиент отменяет свою заявку; бухгалтеру о ней напишет notify-payment
+    const cancel = state.TOKEN ? find("data-cancel") : null;
+    if (cancel) {
+      if (!confirm(`Отменить заявку «${cancel.payee}»?\n\nБухгалтер получит уведомление, платёж проводиться не будет.`)) return;
+      cancelPaymentByToken(state.TOKEN, cancel.id)
+        .then(() => toast("Заявка отменена"))
+        // взяли в работу, пока кнопка висела — база скажет, что делать дальше
+        .catch(err => { console.error(err); toast(err.message || "Не удалось отменить — попробуйте ещё раз"); })
+        .finally(() => loadPaymentsByToken(state.TOKEN).then(renderClient));
+      return;
+    }
 
     const edit = find("data-edit");
     if (edit) {

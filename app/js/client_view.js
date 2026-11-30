@@ -61,6 +61,14 @@ export async function editPaymentByToken(token, id, payee, amount, requisites, d
   return res.data;
 }
 
+// Клиент отменяет заявку, пока она «Принята» (30.11). Условие проверяет база
+// в самом удалении: бухгалтер мог взять заявку в работу, пока кнопка висела.
+export async function cancelPaymentByToken(token, id) {
+  const res = await sb.rpc("cancel_payment_by_token", { p_token: token, p_id: id });
+  if (res.error) throw res.error;
+  return res.data;
+}
+
 // Ответ клиента на вопрос бухгалтера. Файлы уходят тем же списком, что и в
 // заявке: RPC положит их во вложения платежа, а не только в переписку — счёт
 // нужен бухгалтеру там, где он платит.
@@ -230,6 +238,10 @@ function rowHtmlClient(it) {
   if (it.status === "new" && !it.createdByStaff)
     acts.push(`<button class="c-b pri" data-edit="${esc(it.id)}">Исправить</button>`);
   acts.push(`<button class="c-b" data-dup="${esc(it.id)}">Повторить платёж</button>`);
+  // «Отменить» — на тех же условиях, что «Исправить», и без оплаченных частей:
+  // взятую в работу заявку отменяет только бухгалтер (решение владельца 30.11).
+  if (it.status === "new" && !it.createdByStaff && !(it.paidAmount > 0))
+    acts.push(`<button class="c-b bad" data-cancel="${esc(it.id)}">Отменить заявку</button>`);
 
   return `<article class="c-card${cls}">` +
     `<div class="c-r1">` +

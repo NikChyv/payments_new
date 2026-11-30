@@ -56,15 +56,15 @@ async function logFailure(branch: string, paymentId: unknown, chatId: unknown, d
 // телефон): база называет этот чат и имя бухгалтера клиента, и сообщение в
 // него уходит с именем в заголовке — иначе в общем чате не понять, чьё оно.
 type Staff = { chats: string[]; shared: { chat: string; name: string } | null };
-async function staffChats(rec: Record<string, unknown>): Promise<Staff> {
+async function staffChats(rec: Record<string, unknown>, branch: string): Promise<Staff> {
   const { data, error } = await sb.rpc("notify_staff_chats", { p_client_id: rec.client_id ?? null });
   if (error) {
     console.error("notify_staff_chats:", error);
-    await logFailure("новая заявка", rec.id, null, `не удалось получить адресатов: ${error.message}`);
+    await logFailure(branch, rec.id, null, `не удалось получить адресатов: ${error.message}`);
     return { chats: [], shared: null };
   }
   if (data?.unreachable) {
-    await logFailure("новая заявка", rec.id, null,
+    await logFailure(branch, rec.id, null,
       `у бухгалтера «${data.unreachable}» не указан telegram_id — уведомление ушло только админу`);
   }
   return {
@@ -105,10 +105,97 @@ function fmtMoney(v: number) {
   return v.toLocaleString("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " Br";
 }
 
+// Разослать сотрудникам одно сообщение: заголовок у каждого чата свой (см.
+// forWhom), тело общее. Каждому отдельно, ошибка одного не блокирует остальных.
+async function sendStaff(branch: string, rec: Record<string, unknown>, title: string, lines: string) {
+  if (!BOT) {
+    await logFailure(branch, rec.id, null, "не задан TELEGRAM_BOT_TOKEN");
+    return new Response("not configured", { status: 500 });
+  }
+  const staff = await staffChats(rec, branch);
+  if (!staff.chats.length) {
+    await logFailure(branch, rec.id, null,
+      "некому отправить: ни у бухгалтера клиента, ни у админов не указан telegram_id");
+    return new Response("no recipients", { status: 500 });
+  }
+  await Promise.all(staff.chats.map(async (chat) => {
+    // fetch БРОСАЕТ при сетевой ошибке, а не возвращает !ok. Необёрнутый, он
+    // проходил мимо журнала и ронял Promise.all целиком — тот же класс, что
+    // уже закрыт в notify-client.
+    let res: Response;
+    try {
+      res = await fetch(`${TG}/bot${BOT}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chat,
+          text: `${title}${forWhom(staff, chat)}</b>\n` + lines,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        }),
+      });
+    } catch (e) {
+      const detail = `Telegram недоступен: ${e instanceof Error ? e.message : String(e)}`;
+      console.error(detail);
+      await logFailure(branch, rec.id, chat, detail);
+      return;
+    }
+    if (!res.ok) {
+      // Без этой записи бухгалтеры просто не узнали бы о заявке, и никто бы
+      // этого не заметил (M4.4).
+      const detail = await res.text();
+      console.error(`Telegram error for ${chat}:`, detail);
+      await logFailure(branch, rec.id, chat, `${res.status} ${detail}`);
+    }
+  }));
+  return new Response("ok");
+}
+
+// Тело сообщения о заявке — одинаковое у «новой» и «отменённой».
+function paymentLines(rec: Record<string, any>, withFile: boolean) {
+  const fileUrl = withFile ? safeUrl(rec.file_url) : "";
+  return [
+    ``,
+    `👤 Клиент: ${esc(rec.client || "—")}`,
+    `💳 Кому: ${esc(rec.payee || "—")}`,
+    // суммы может не быть: с приложенным документом она необязательна (05.10)
+    `💰 Сумма: ${rec.amount == null ? "в документе" : fmtMoney(Number(rec.amount))}`,
+    `📅 Срок: ${rec.due ? fmtDate(rec.due) : "—"}`,
+    rec.purpose    ? `📝 ${esc(rec.purpose)}`    : null,
+    rec.requisites ? `🔢 ${esc(rec.requisites)}` : null,
+    fileUrl        ? `📎 <a href="${fileUrl}">Открыть файл</a>` : null,
+  ].filter(Boolean).join("\n");
+}
+
+// Клиент отменил заявку (30.11, cancel_payment_by_token). Вебхук на DELETE
+// срабатывает на любое удаление — бухгалтер сам удалил из очереди, «Отменить
+// оплату» убрала копию повторяющегося. Сообщаем только об отмене клиентом, а
+// узнаём её по журналу: удаление пишется туда со снимком строки и ролью, и
+// клиент по ссылке — это роль anon. Своё удаление сотруднику пересказывать
+// незачем.
+async function cancelled(rec: Record<string, any>) {
+  const { data, error } = await sb.from("payments_audit")
+    .select("changed_role").eq("payment_id", String(rec.id)).eq("action", "DELETE")
+    .order("id", { ascending: false }).limit(1);
+  if (error) {
+    await logFailure("отмена клиентом", rec.id, null, `не прочитался журнал: ${error.message}`);
+    return new Response("audit error", { status: 500 });
+  }
+  if (data?.[0]?.changed_role !== "anon") return new Response("skip: not by client");
+  // Файл не прикладываем: заявки больше нет, а ссылка — тот же счёт, что
+  // пришёл в «новой заявке».
+  return await sendStaff("отмена клиентом", rec, "❌ <b>Клиент отменил заявку", paymentLines(rec, false));
+}
+
 serve(async (req) => {
   if (!fromWebhook(req)) return new Response("forbidden", { status: 403 });
   try {
-    const { record } = await req.json();
+    const body = await req.json();
+    if (body?.type === "DELETE") {
+      if (!body.old_record) return new Response("no record", { status: 400 });
+      return await cancelled(body.old_record);
+    }
+    const record = body?.record;
     if (!record) return new Response("no record", { status: 400 });
 
     // следующая копия повторяющегося платежа создаётся системой после «Оплачено» —
@@ -121,68 +208,9 @@ serve(async (req) => {
     if (record.created_by_staff) return new Response("skip: staff-created");
 
     // Некому слать — это поломка настройки, а не «нечего делать»: заявка есть,
-    // а бухгалтеры о ней не узнают. Пишем в журнал, иначе снова тихо.
-    // Проверяем ПОСЛЕ пропусков выше: по авто-копиям адресатов искать незачем.
-    if (!BOT) {
-      await logFailure("новая заявка", record.id, null, "не задан TELEGRAM_BOT_TOKEN");
-      return new Response("not configured", { status: 500 });
-    }
-    const staff = await staffChats(record);
-    const chats = staff.chats;
-    if (!chats.length) {
-      await logFailure("новая заявка", record.id, null,
-        "некому отправить: ни у бухгалтера клиента, ни у админов не указан telegram_id");
-      return new Response("no recipients", { status: 500 });
-    }
-
-    const fileUrl = safeUrl(record.file_url);
-
-    // заголовок у каждого чата свой (см. forWhom), остальное одинаковое
-    const lines = [
-      ``,
-      `👤 Клиент: ${esc(record.client || "—")}`,
-      `💳 Кому: ${esc(record.payee || "—")}`,
-      // суммы может не быть: с приложенным документом она необязательна (05.10)
-      `💰 Сумма: ${record.amount == null ? "в документе" : fmtMoney(Number(record.amount))}`,
-      `📅 Срок: ${record.due ? fmtDate(record.due) : "—"}`,
-      record.purpose    ? `📝 ${esc(record.purpose)}`    : null,
-      record.requisites ? `🔢 ${esc(record.requisites)}` : null,
-      fileUrl           ? `📎 <a href="${fileUrl}">Открыть файл</a>` : null,
-    ].filter(Boolean).join("\n");
-
-    // шлём каждому получателю отдельно; ошибка одного не блокирует остальных
-    await Promise.all(chats.map(async (chat) => {
-      // fetch БРОСАЕТ при сетевой ошибке, а не возвращает !ok. Необёрнутый, он
-      // проходил мимо журнала и ронял Promise.all целиком — тот же класс, что
-      // уже закрыт в notify-client.
-      let res: Response;
-      try {
-        res = await fetch(`${TG}/bot${BOT}/sendMessage`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chat_id: chat,
-            text: `📋 <b>Новая заявка на оплату${forWhom(staff, chat)}</b>\n` + lines,
-            parse_mode: "HTML",
-            disable_web_page_preview: true,
-          }),
-        });
-      } catch (e) {
-        const detail = `Telegram недоступен: ${e instanceof Error ? e.message : String(e)}`;
-        console.error(detail);
-        await logFailure("новая заявка", record.id, chat, detail);
-        return;
-      }
-      if (!res.ok) {
-        // Без этой записи бухгалтеры просто не узнали бы о заявке, и никто бы
-        // этого не заметил (M4.4).
-        const detail = await res.text();
-        console.error(`Telegram error for ${chat}:`, detail);
-        await logFailure("новая заявка", record.id, chat, `${res.status} ${detail}`);
-      }
-    }));
-
-    return new Response("ok");
+    // а бухгалтеры о ней не узнают; sendStaff пишет это в журнал. Проверка
+    // ПОСЛЕ пропусков выше: по авто-копиям адресатов искать незачем.
+    return await sendStaff("новая заявка", record, "📋 <b>Новая заявка на оплату", paymentLines(record, true));
   } catch (e) {
     console.error(e);
     await logFailure("вызов целиком", null, null,
